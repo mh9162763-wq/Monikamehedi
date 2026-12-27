@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>ADNEXO Earn Bot</title>
+  <title>Mehedi Earn Bot</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="//libtl.com/sdk.js" data-zone="12565822" data-sdk="show_12565822"></script>
   <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
@@ -83,11 +83,11 @@
         <img id="user-photo" class="profile-photo" src="" alt="Profile" />
         <div class="profile-info">
           <div id="user-name" class="user-name">Loading...</div>
-          <div class="app-subtitle">ADNEXO · Mini App</div>
+          <div class="app-subtitle">Mehedi · Mini App</div>
         </div>
       </div>
       <div class="card main-card">
-        <h1 class="app-title">ADNEXO</h1>
+        <h1 class="app-title">Mehedi</h1>
         <div class="country-badge">
           <span>🌐</span>
           <span>Country: <strong id="country-name">Global</strong></span>
@@ -209,7 +209,7 @@
     'use strict';
 
     // ============================================================
-    // BOT IDENTITY – MEHEDI Bot (mehedi26eran_bot)
+    // BOT IDENTITY – Mehedi Bot (mehedi26eran_bot)
     // ============================================================
     const ADMIN_IDS = [7361554068];
     const BOT_NAME  = 'mehedi26eran_bot';
@@ -278,7 +278,12 @@
     let rewardGivenForCurrentSession = false;
     let stuckCheckInterval = null;
     let lastAdClickAt = 0;
-    const AD_CLICK_COOLDOWN_MS = 500;
+    const AD_CLICK_COOLDOWN_MS = 800;
+
+    // Admin local write protection (prevents snapshot from instantly flipping toggle)
+    let adminLocalWriteUntil = 0;
+    let lastKnownAdsEnabled = true;
+    let lastKnownAllowedCountries = DEFAULT_COUNTRIES.slice();
 
     let lastCountryCheck = 0;
     let isDetectingCountry = false;
@@ -377,11 +382,11 @@
     }
 
     function cacheKey() {
-      return 'adnexo_cache_' + BOT_NAME + '_' + (currentUserId || 'guest');
+      return 'mehedi_cache_' + BOT_NAME + '_' + (currentUserId || 'guest');
     }
 
     function countryCacheKey() {
-      return 'adnexo_country_cache_' + BOT_NAME + '_' + (currentUserId || 'guest');
+      return 'mehedi_country_cache_' + BOT_NAME + '_' + (currentUserId || 'guest');
     }
 
     function saveCache() {
@@ -528,10 +533,14 @@
           const d = snap.data() || {};
           if (Array.isArray(d.allowed_countries) && d.allowed_countries.length) {
             allowedCountries = d.allowed_countries.slice();
+            lastKnownAllowedCountries = allowedCountries.slice();
           } else {
             allowedCountries = DEFAULT_COUNTRIES.slice();
+            lastKnownAllowedCountries = allowedCountries.slice();
           }
-          return d.ads_enabled !== false;
+          const enabled = d.ads_enabled !== false;
+          lastKnownAdsEnabled = enabled;
+          return enabled;
         }
         // First time only – create settings for this bot
         await settingsRef().set({
@@ -540,9 +549,13 @@
           updated_at: firebase.firestore.FieldValue.serverTimestamp()
         }, { merge: true });
         allowedCountries = DEFAULT_COUNTRIES.slice();
+        lastKnownAllowedCountries = allowedCountries.slice();
+        lastKnownAdsEnabled = true;
         return true;
       } catch (e) {
         allowedCountries = DEFAULT_COUNTRIES.slice();
+        lastKnownAllowedCountries = allowedCountries.slice();
+        lastKnownAdsEnabled = true;
         return true;
       }
     }
@@ -551,22 +564,47 @@
       if (!db) return;
       if (settingsUnsub) settingsUnsub();
       settingsUnsub = settingsRef().onSnapshot(function(snap) {
+        // Ignore snapshot while admin just wrote (prevents auto-flip)
+        if (Date.now() < adminLocalWriteUntil) {
+          return;
+        }
+
         if (snap.exists) {
           const d = snap.data() || {};
-          adsEnabled = d.ads_enabled !== false;
+          const newEnabled = d.ads_enabled !== false;
+          let newCountries = allowedCountries;
+
           if (Array.isArray(d.allowed_countries) && d.allowed_countries.length) {
-            allowedCountries = d.allowed_countries.slice();
+            newCountries = d.allowed_countries.slice();
           } else {
-            allowedCountries = DEFAULT_COUNTRIES.slice();
+            newCountries = DEFAULT_COUNTRIES.slice();
+          }
+
+          // Only apply if values actually changed from what we last knew
+          const countriesChanged = JSON.stringify(newCountries) !== JSON.stringify(lastKnownAllowedCountries);
+          const enabledChanged = newEnabled !== lastKnownAdsEnabled;
+
+          if (enabledChanged || countriesChanged) {
+            adsEnabled = newEnabled;
+            allowedCountries = newCountries;
+            lastKnownAdsEnabled = newEnabled;
+            lastKnownAllowedCountries = newCountries.slice();
+            updateUI();
+            updateAdminToggleUI();
+            renderCountryCheckboxes();
           }
         } else {
           adsEnabled = true;
           allowedCountries = DEFAULT_COUNTRIES.slice();
+          lastKnownAdsEnabled = true;
+          lastKnownAllowedCountries = allowedCountries.slice();
+          updateUI();
+          updateAdminToggleUI();
+          renderCountryCheckboxes();
         }
-        updateUI();
-        updateAdminToggleUI();
-        renderCountryCheckboxes();
-      }, function(err) {});
+      }, function(err) {
+        console.warn('settings snapshot error', err);
+      });
     }
 
     async function toggleAdsEnabled() {
@@ -575,17 +613,30 @@
       btn.disabled = true;
       try {
         const newVal = !adsEnabled;
+
+        // Protect against immediate snapshot overwrite
+        adminLocalWriteUntil = Date.now() + 4000;
+
+        // Update local state first
+        adsEnabled = newVal;
+        lastKnownAdsEnabled = newVal;
+        updateAdminToggleUI();
+        updateUI();
+
         await settingsRef().set({
           ads_enabled: newVal,
           updated_at: firebase.firestore.FieldValue.serverTimestamp(),
           updated_by: String(currentUserId),
           last_toggle_at: Date.now()
         }, { merge: true });
-        adsEnabled = newVal;
-        updateAdminToggleUI();
-        updateUI();
+
         showToast(newVal ? 'সব ইউজারের কাজ চালু করা হয়েছে' : 'সব ইউজারের কাজ বন্ধ করা হয়েছে');
       } catch (e) {
+        // Revert on failure
+        adsEnabled = !adsEnabled;
+        lastKnownAdsEnabled = adsEnabled;
+        updateAdminToggleUI();
+        updateUI();
         showToast('আপডেট করতে সমস্যা হয়েছে');
       } finally {
         btn.disabled = false;
@@ -609,7 +660,10 @@
     async function saveAllowedCountries() {
       if (!db || !userData || !userData.is_admin) return;
       const btn = $('#btn-save-countries');
-      if (btn) btn.disabled = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'সেভ হচ্ছে...';
+      }
       try {
         const selected = [];
         ALL_SELECTABLE_COUNTRIES.forEach(function(c) {
@@ -618,22 +672,37 @@
         });
         if (!selected.length) {
           showToast('কমপক্ষে ১টি দেশ সিলেক্ট করুন');
-          if (btn) btn.disabled = false;
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'দেশ সেভ করুন';
+          }
           return;
         }
+
+        // Protect against immediate snapshot overwrite
+        adminLocalWriteUntil = Date.now() + 4000;
+
+        // Update local first
+        allowedCountries = selected.slice();
+        lastKnownAllowedCountries = selected.slice();
+        updateUI();
+        renderCountryCheckboxes();
+
         await settingsRef().set({
           allowed_countries: selected,
           updated_at: firebase.firestore.FieldValue.serverTimestamp(),
           updated_by: String(currentUserId)
         }, { merge: true });
-        allowedCountries = selected.slice();
-        updateUI();
-        renderCountryCheckboxes();
+
         showToast('দেশ সেভ হয়েছে: ' + selected.join(', '));
       } catch (e) {
+        console.warn('saveAllowedCountries error', e);
         showToast('সেভ করতে সমস্যা হয়েছে');
       } finally {
-        if (btn) btn.disabled = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'দেশ সেভ করুন';
+        }
       }
     }
 
@@ -720,7 +789,7 @@
       updateUI();
       updateAdminToggleUI();
 
-      lastLinkIndex = Number(localStorage.getItem('adnexo_last_link_idx_' + BOT_NAME) || -1);
+      lastLinkIndex = Number(localStorage.getItem('mehedi_last_link_idx_' + BOT_NAME) || -1);
 
       function applyDetectedCountry(c) {
         if (!userData) return;
@@ -815,12 +884,17 @@
                        !pendingDirectReward;
 
       if (btn) {
-        btn.disabled = !canWatch;
         if (canWatch) {
+          btn.disabled = false;
           btn.style.pointerEvents = '';
           btn.innerHTML = '<span class="icon">▶</span> Watch Ad';
         } else if (isWatchingAd || pendingDirectReward) {
+          btn.disabled = true;
           btn.style.pointerEvents = 'none';
+        } else {
+          btn.disabled = true;
+          btn.style.pointerEvents = '';
+          btn.innerHTML = '<span class="icon">▶</span> Watch Ad';
         }
       }
 
@@ -831,14 +905,15 @@
 
     function getNextDirectLink() {
       lastLinkIndex = (lastLinkIndex + 1) % DIRECT_LINKS.length;
-      try { localStorage.setItem('adnexo_last_link_idx_' + BOT_NAME, String(lastLinkIndex)); } catch(e){}
+      try { localStorage.setItem('mehedi_last_link_idx_' + BOT_NAME, String(lastLinkIndex)); } catch(e){}
       return DIRECT_LINKS[lastLinkIndex];
     }
 
     // ============================================================
-    // WATCH AD – Strong single-click lock
+    // WATCH AD – Strong single-click lock + reliable reset
     // ============================================================
     async function handleWatchAd() {
+      // Hard lock against multi-click / stuck state
       if (isWatchingAd || pendingDirectReward || rewardGivenForCurrentSession) return;
       if (Date.now() - lastAdClickAt < AD_CLICK_COOLDOWN_MS) return;
 
@@ -851,6 +926,7 @@
         return;
       }
 
+      // Start loading state immediately
       isWatchingAd = true;
       pendingDirectReward = false;
       userLeftForAd = false;
@@ -863,9 +939,15 @@
       if (btn) {
         btn.disabled = true;
         btn.style.pointerEvents = 'none';
-        btn.innerHTML = '<span class="icon">⏳</span> Loading Ad...';
+        btn.innerHTML = '<span class="icon">⏳</span> Loading...';
       }
 
+      // User requested ~20ms load feel before proceeding
+      await new Promise(function(r){ setTimeout(r, 25); });
+
+      if (!isWatchingAd) return; // aborted during delay
+
+      // Safety: force-reset if stuck longer than 12s
       if (stuckCheckInterval) clearInterval(stuckCheckInterval);
       stuckCheckInterval = setInterval(function() {
         if (!isWatchingAd && !pendingDirectReward) {
@@ -873,21 +955,18 @@
           stuckCheckInterval = null;
           return;
         }
-        if (Date.now() - watchStartTime > 9000) {
+        if (Date.now() - watchStartTime > 12000) {
           clearInterval(stuckCheckInterval);
           stuckCheckInterval = null;
-          resetWatchButton();
+          forceFullReset();
         }
-      }, 1500);
-
-      await new Promise(function(r){ setTimeout(r, 30); });
-      if (!isWatchingAd) return;
+      }, 1200);
 
       try {
         if (typeof show_12565822 === 'function') {
           const sdkPromise = show_12565822();
           const timeoutPromise = new Promise(function(_, reject) {
-            setTimeout(function(){ reject(new Error('sdk_timeout')); }, 7000);
+            setTimeout(function(){ reject(new Error('sdk_timeout')); }, 6500);
           });
           try {
             await Promise.race([sdkPromise, timeoutPromise]);
@@ -899,7 +978,7 @@
           openDirectLinkFallback();
         }
       } catch (e) {
-        resetWatchButton();
+        forceFullReset();
       }
     }
 
@@ -910,7 +989,7 @@
       }
     }
 
-    function resetWatchButton() {
+    function forceFullReset() {
       isWatchingAd = false;
       pendingDirectReward = false;
       userLeftForAd = false;
@@ -939,6 +1018,10 @@
       updateUI();
     }
 
+    function resetWatchButton() {
+      forceFullReset();
+    }
+
     function finishAdAndReward() {
       if (rewardGivenForCurrentSession) return;
       if (!isWatchingAd && !pendingDirectReward) return;
@@ -949,13 +1032,16 @@
       userLeftForAd = false;
 
       giveReward();
-      resetWatchButton();
+      // Small delay so UI shows the point increase before re-enabling
+      setTimeout(function() {
+        forceFullReset();
+      }, 150);
     }
 
     function tryRewardOnReturn() {
       if (!pendingDirectReward) return;
       if (rewardGivenForCurrentSession) return;
-      if (Date.now() - linkOpenTime < 250) return;
+      if (Date.now() - linkOpenTime < 300) return;
 
       const isVisible = !document.hidden && document.visibilityState === 'visible';
       if (isVisible || userLeftForAd) {
@@ -987,16 +1073,10 @@
       if (pendingResetTimeout) clearTimeout(pendingResetTimeout);
       pendingResetTimeout = setTimeout(function () {
         if (pendingDirectReward && !rewardGivenForCurrentSession) {
-          pendingDirectReward = false;
-          userLeftForAd = false;
-          isWatchingAd = false;
-          clearReturnPoll();
-          updateUI();
-          const b = $('#btn-watch-ad');
-          if (b) b.innerHTML = '<span class="icon">▶</span> Watch Ad';
+          forceFullReset();
           showToast('সময় শেষ। আবার চেষ্টা করুন।');
         }
-      }, 75000);
+      }, 70000);
 
       clearReturnPoll();
       returnPollInterval = setInterval(function () {
@@ -1008,7 +1088,7 @@
           userLeftForAd = true;
         }
         tryRewardOnReturn();
-      }, 280);
+      }, 250);
 
       try {
         if (tg && typeof tg.openLink === 'function') {
@@ -1017,7 +1097,9 @@
           window.open(link, '_blank');
         }
       } catch (e) {
-        try { window.location.href = link; } catch (e2) {}
+        try { window.location.href = link; } catch (e2) {
+          forceFullReset();
+        }
       }
     }
 
@@ -1027,16 +1109,18 @@
         if (pendingDirectReward || isWatchingAd) userLeftForAd = true;
         return;
       }
+      // Became visible again
       if (pendingDirectReward) {
         tryRewardOnReturn();
         return;
       }
       if (isWatchingAd && !pendingDirectReward && linkOpenTime === 0) {
+        // SDK path that never completed – force unlock after short wait
         setTimeout(function() {
           if (isWatchingAd && !pendingDirectReward && !rewardGivenForCurrentSession) {
-            resetWatchButton();
+            forceFullReset();
           }
-        }, 2800);
+        }, 2500);
       }
     }
 
@@ -1054,7 +1138,7 @@
       saveCache();
       updateUI();
 
-      // 2. Server-side atomic increment (race condition safe)
+      // 2. Server-side atomic increment (race condition safe for many concurrent users)
       if (db && currentUserId) {
         userDocRef().set({
           current_points:  firebase.firestore.FieldValue.increment(1),
